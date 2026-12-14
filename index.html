@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>範例紋理合成 · Example-Based Texture Synthesis</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#17131f;color:#f2ecff}
+header{padding:20px 16px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,40px)}h1 span{color:#c39bff;font-size:.55em;display:block;letter-spacing:.08em}
+.sub{color:#bfb3d9;line-height:1.6}.wrap{max-width:1100px;margin:auto;padding:12px 16px 24px;display:grid;gap:14px}
+@media(min-width:860px){.wrap{grid-template-columns:290px 1fr}}
+.card{background:#241c33;border:1px solid #40325e;border-radius:16px;padding:16px}
+label{display:block;font-size:14px;margin:12px 0 4px}input[type=range],select{width:100%;padding:8px;border-radius:8px}output{color:#ffd27a;font-weight:700}
+button{background:#8b5cf6;border:0;border-radius:10px;padding:11px 16px;font-weight:800;cursor:pointer;color:#fff;margin:8px 4px 0 0}
+button.alt{background:#372a52}canvas{image-rendering:pixelated;width:100%;height:auto;display:block;background:#000;border-radius:12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:560px){.grid{grid-template-columns:1fr}}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.stat{background:#1b1429;border-radius:12px;padding:10px}.stat b{display:block;font-size:19px;color:#ffd27a}
+footer{max-width:1100px;margin:auto;padding:0 16px 28px;color:#9c8fbd;font-size:13px;line-height:1.7}
+.badge{display:inline-block;background:#3d2a63;color:#d9c6ff;border-radius:999px;padding:2px 9px;font-size:12px}
+</style></head><body>
+<header><h1>範例紋理合成<span>EXAMPLE-BASED TEXTURE SYNTHESIS · PATCHMATCH</span></h1>
+<p class="sub">只給一小塊範例紋理，用 PatchMatch 近似最近鄰搜尋（隨機初始化 → 鄰居傳播 → 指數縮小半徑隨機搜尋）為輸出每個像素找最像的範例 patch，再以重疊 patch 投票平均合成大面積無縫紋理。能量（平均 patch 距離）會隨迭代下降。<span class="badge">範例紋理為程序生成 · 教學模型</span></p></header>
+<div class="wrap">
+<section class="card"><h2>參數控制</h2>
+<label>範例紋理</label><select id="pattern">
+<option value="brick">磚牆</option><option value="dots">圓點布</option><option value="weave">編織格紋</option>
+<option value="marble">大理石紋</option><option value="leaves">葉簇斑點</option></select>
+<label>Patch 大小 <output id="oPatch"></output> px（奇數）</label><input id="patch" type="range" min="3" max="11" step="2" value="7">
+<label>PatchMatch 迭代 <output id="oIter"></output> 輪</label><input id="iter" type="range" min="1" max="8" step="1" value="4">
+<label>輸出尺寸 <output id="oSize"></output> px</label><input id="size" type="range" min="64" max="160" step="32" value="96">
+<label>隨機種子 <output id="oSeed"></output></label><input id="seed" type="range" min="1" max="99" step="1" value="11">
+<button id="run">🧩 執行合成</button><button id="step" class="alt">只跑 1 輪看能量</button>
+<p class="sub">原理：自然影像的最近鄰 patch 具同調性——某像素的好匹配，其鄰居的匹配平移一格通常也很好。PatchMatch 利用這點以近乎線性時間找到近似最近鄰，遠快於暴力搜尋。</p>
+</section>
+<main style="display:grid;gap:14px;align-content:start">
+<section class="card"><div class="grid">
+<div><h3>範例（48×48）</h3><canvas id="srcCanvas" width="48" height="48"></canvas></div>
+<div><h3>合成輸出</h3><canvas id="outCanvas" width="128" height="128"></canvas></div>
+<div><h3>最近鄰場 NNF（顏色=來源座標）</h3><canvas id="nnfCanvas" width="128" height="128"></canvas></div>
+<div><h3>每輪平均 Patch 能量</h3><canvas id="energyCanvas" width="320" height="180" style="image-rendering:auto"></canvas></div>
+</div></section>
+<section class="card"><div class="stats" id="stats"></div><p class="sub" id="note"></p></section>
+</main></div>
+<footer>免責聲明：本網站為非營利教育用途，範例紋理為程序生成的示意圖案，合成結果僅供教學演示 PatchMatch 演算法，不保證視覺品質，亦不涉及任何真實影像版權素材。</footer>
+<script>
+"use strict";
+function mulberry(seed){let a=seed>>>0;return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function clamp255(v){return v<0?0:v>255?255:v|0}
+// Procedural example textures, RGB Uint8ClampedArray w*h*3, tileable-ish.
+function makeExample(pattern,w,h,seed){
+  var rng=mulberry(seed||1),img=new Uint8ClampedArray(w*h*3),noise=[];
+  for(var i=0;i<w*h;i++)noise.push(rng());
+  function set(x,y,r,g,b){var j=(y*w+x)*3;img[j]=clamp255(r);img[j+1]=clamp255(g);img[j+2]=clamp255(b)}
+  var blobs=[];for(var k=0;k<26;k++)blobs.push({x:rng()*w,y:rng()*h,r:3+rng()*6,hue:rng()});
+  for(var y=0;y<h;y++)for(var x=0;x<w;x++){
+    var n=noise[y*w+x]*26-13;
+    if(pattern==="brick"){
+      var row=Math.floor(y/8),off=(row%2)*12,bx=(x+off)%24;
+      if(y%8===0||bx===0)set(x,y,225+n,218+n,205+n);
+      else set(x,y,168+n+((row*37+Math.floor((x+off)/24)*17)%30),74+n,52+n);
+    }else if(pattern==="dots"){
+      var cx=((x%16)+16)%16-8,cy=((y%16)+16)%16-8,d=Math.hypot(cx,cy);
+      if(d<4.5)set(x,y,255,209,102);else if(d<6)set(x,y,240,120,90);else set(x,y,38+n,84+n,124+n);
+    }else if(pattern==="weave"){
+      var over=((Math.floor(x/6)+Math.floor(y/6))%2===0);
+      if(over)set(x,y,196+n+((x%6)-3)*9,64+n,74+n);else set(x,y,52+n,96+n+((y%6)-3)*9,150+n);
+    }else if(pattern==="marble"){
+      var v=Math.sin((x*0.55+y*0.22)+4.5*Math.sin(x*0.13+y*0.31)+3*Math.sin((x+y)*0.07));
+      var vein=Math.pow(1-Math.abs(v),6),base=205+v*28+n;
+      set(x,y,base-vein*120,base-vein*105,base+12-vein*70);
+    }else{ // leaves
+      var best=1e9,bh=0;
+      blobs.forEach(function(bl){var dx=Math.min(Math.abs(x-bl.x),w-Math.abs(x-bl.x)),dy=Math.min(Math.abs(y-bl.y),h-Math.abs(y-bl.y));var dd=Math.hypot(dx,dy)/bl.r;if(dd<best){best=dd;bh=bl.hue}});
+      if(best<1)set(x,y,60+bh*70+n,140+bh*70+n,55+n);else set(x,y,24+n,58+n,34+n);
+    }
+  }
+  return img;
+}
+// SSD between patch centred (ax,ay) in A and (bx,by) in B, clamped sampling at borders.
+function patchDistance(A,aw,ah,ax,ay,B,bw,bh,bx,by,patch){
+  var r=(patch-1)/2,sum=0;
+  for(var dy=-r;dy<=r;dy++)for(var dx=-r;dx<=r;dx++){
+    var x1=Math.min(aw-1,Math.max(0,ax+dx)),y1=Math.min(ah-1,Math.max(0,ay+dy));
+    var x2=Math.min(bw-1,Math.max(0,bx+dx)),y2=Math.min(bh-1,Math.max(0,by+dy));
+    var i=(y1*aw+x1)*3,j=(y2*bw+x2)*3;
+    var dr=A[i]-B[j],dg=A[i+1]-B[j+1],db=A[i+2]-B[j+2];
+    sum+=dr*dr+dg*dg+db*db;
+  }
+  return sum;
+}
+// PatchMatch: for each output pixel find approx NN patch centre in source.
+// Initial output guess = random source pixels (so distance is output-patch vs source-patch
+// against a current reconstruction); classic formulation here: match output patches of the
+// *current synthesized image* to source. We iterate: NNF search + voting reconstruction.
+function patchMatch(src,sw,sh,out,ow,oh,patch,iters,seed){
+  var rng=mulberry(seed||1),r=(patch-1)/2;
+  var nnf=new Int32Array(ow*oh*2),dist=new Float64Array(ow*oh),energies=[];
+  for(var i=0;i<ow*oh;i++){nnf[i*2]=r+Math.floor(rng()*Math.max(1,sw-2*r));nnf[i*2+1]=r+Math.floor(rng()*Math.max(1,sh-2*r))}
+  function tryCandidate(x,y,cx,cy){
+    cx=Math.min(sw-1-r,Math.max(r,cx));cy=Math.min(sh-1-r,Math.max(r,cy));
+    var idx=y*ow+x,d=patchDistance(out,ow,oh,x,y,src,sw,sh,cx,cy,patch);
+    if(d<dist[idx]){dist[idx]=d;nnf[idx*2]=cx;nnf[idx*2+1]=cy;return true}return false;
+  }
+  for(var it=0;it<iters;it++){
+    for(var q=0;q<ow*oh;q++)dist[q]=patchDistance(out,ow,oh,q%ow,Math.floor(q/ow),src,sw,sh,nnf[q*2],nnf[q*2+1],patch);
+    var forward=(it%2===0);
+    for(var yi=0;yi<oh;yi++)for(var xi=0;xi<ow;xi++){
+      var x=forward?xi:ow-1-xi,y=forward?yi:oh-1-yi,idx=y*ow+x;
+      // propagation from already-scanned neighbours (shifted by scan direction)
+      var nx=forward?x-1:x+1,ny=forward?y-1:y+1;
+      if(nx>=0&&nx<ow){var n1=y*ow+nx;tryCandidate(x,y,nnf[n1*2]+(x-nx),nnf[n1*2+1])}
+      if(ny>=0&&ny<oh){var n2=ny*ow+x;tryCandidate(x,y,nnf[n2*2],nnf[n2*2+1]+(y-ny))}
+      // random search with exponentially shrinking radius
+      var radius=Math.max(sw,sh);
+      while(radius>=1){
+        var cx=nnf[idx*2]+Math.round((rng()*2-1)*radius),cy=nnf[idx*2+1]+Math.round((rng()*2-1)*radius);
+        tryCandidate(x,y,cx,cy);radius=Math.floor(radius/2);
+      }
+    }
+    var total=0;for(var s=0;s<ow*oh;s++)total+=dist[s];
+    energies.push(total/(ow*oh*patch*patch*3)); // mean squared error per channel
+    out=reconstruct(src,sw,sh,nnf,ow,oh,patch);
+  }
+  return{nnf:nnf,dist:dist,energies:energies,image:out};
+}
+// Voting: every output pixel averages contributions of all patches covering it.
+function reconstruct(src,sw,sh,nnf,ow,oh,patch){
+  var r=(patch-1)/2,acc=new Float64Array(ow*oh*3),cnt=new Float64Array(ow*oh);
+  for(var y=0;y<oh;y++)for(var x=0;x<ow;x++){
+    var cx=nnf[(y*ow+x)*2],cy=nnf[(y*ow+x)*2+1];
+    for(var dy=-r;dy<=r;dy++)for(var dx=-r;dx<=r;dx++){
+      var ox=x+dx,oy=y+dy;if(ox<0||oy<0||ox>=ow||oy>=oh)continue;
+      var sx=Math.min(sw-1,Math.max(0,cx+dx)),sy=Math.min(sh-1,Math.max(0,cy+dy));
+      var si=(sy*sw+sx)*3,oi=(oy*ow+ox)*3;
+      acc[oi]+=src[si];acc[oi+1]+=src[si+1];acc[oi+2]+=src[si+2];cnt[oy*ow+ox]++;
+    }
+  }
+  var out=new Uint8ClampedArray(ow*oh*3);
+  for(var i=0;i<ow*oh;i++)for(var c=0;c<3;c++)out[i*3+c]=cnt[i]?acc[i*3+c]/cnt[i]:0;
+  return out;
+}
+function synthesize(pattern,ow,oh,patch,iters,seed){
+  var sw=48,sh=48,src=makeExample(pattern,sw,sh,seed);
+  var rng=mulberry((seed||1)*7919+13),init=new Uint8ClampedArray(ow*oh*3);
+  for(var i=0;i<ow*oh;i++){var sx=Math.floor(rng()*sw),sy=Math.floor(rng()*sh),si=(sy*sw+sx)*3;
+    init[i*3]=src[si];init[i*3+1]=src[si+1];init[i*3+2]=src[si+2]}
+  var res=patchMatch(src,sw,sh,init,ow,oh,patch,iters,seed);
+  res.source=src;res.sw=sw;res.sh=sh;return res;
+}
+var el={};["pattern","patch","iter","size","seed","run","step","srcCanvas","outCanvas","nnfCanvas","energyCanvas","stats","note"].forEach(function(id){el[id]=document.getElementById(id)});
+function paint(canvas,img,w,h){
+  canvas.width=w;canvas.height=h;var c=canvas.getContext?canvas.getContext("2d"):null;if(!c||!c.createImageData)return;
+  var id=c.createImageData(w,h);
+  for(var i=0;i<w*h;i++){id.data[i*4]=img[i*3];id.data[i*4+1]=img[i*3+1];id.data[i*4+2]=img[i*3+2];id.data[i*4+3]=255}
+  c.putImageData(id,0,0);
+}
+function run(itersOverride){
+  ["Patch","Iter","Size","Seed"].forEach(function(k){var o=document.getElementById("o"+k);if(o)o.textContent=el[k.toLowerCase()].value});
+  var size=+el.size.value,iters=itersOverride||+el.iter.value,t0=Date.now();
+  var res=synthesize(el.pattern.value,size,size,+el.patch.value,iters,+el.seed.value);
+  var ms=Date.now()-t0;
+  paint(el.srcCanvas,res.source,res.sw,res.sh);
+  paint(el.outCanvas,res.image,size,size);
+  var nnfImg=new Uint8ClampedArray(size*size*3);
+  for(var i=0;i<size*size;i++){nnfImg[i*3]=res.nnf[i*2]/res.sw*255;nnfImg[i*3+1]=res.nnf[i*2+1]/res.sh*255;nnfImg[i*3+2]=140}
+  paint(el.nnfCanvas,nnfImg,size,size);
+  var ec=el.energyCanvas.getContext?el.energyCanvas.getContext("2d"):null;
+  if(ec){var W=el.energyCanvas.width,H=el.energyCanvas.height;ec.fillStyle="#1b1429";ec.fillRect(0,0,W,H);
+    var mx=Math.max.apply(null,res.energies.concat([1]));
+    ec.strokeStyle="#ffd27a";ec.lineWidth=3;ec.beginPath();
+    res.energies.forEach(function(e,i){var x=24+i*(W-48)/Math.max(1,res.energies.length-1),y=H-24-(e/mx)*(H-48);i?ec.lineTo(x,y):ec.moveTo(x,y);
+      ec.fillStyle="#fff";ec.font="12px sans-serif";ec.fillText(e.toFixed(0),x-8,y-8)});
+    ec.stroke();ec.fillStyle="#bfb3d9";ec.fillText("迭代 →（越低越像範例）",24,H-6)}
+  el.stats.innerHTML=[["輸出像素",size+"×"+size],["Patch",el.patch.value+"×"+el.patch.value],["迭代",iters+" 輪"],
+    ["最終能量 MSE",res.energies[res.energies.length-1].toFixed(1)],["耗時 ms",ms]]
+    .map(function(s){return '<div class="stat"><span>'+s[0]+'</span><b>'+s[1]+'</b></div>'}).join("");
+  el.note.textContent="NNF 圖中大片同色 = 鄰居共用平移一致的來源 patch（同調性），正是 PatchMatch 傳播步驟的成果。能量序列："+res.energies.map(function(e){return e.toFixed(0)}).join(" → ");
+  return res;
+}
+el.run.onclick=function(){run()};
+el.step.onclick=function(){run(1)};
+["pattern","patch","iter","size","seed"].forEach(function(id){el[id].addEventListener("input",function(){
+  ["Patch","Iter","Size","Seed"].forEach(function(k){var o=document.getElementById("o"+k);if(o)o.textContent=el[k.toLowerCase()].value})})});
+run();
+window.__app={makeExample:makeExample,patchDistance:patchDistance,patchMatch:patchMatch,reconstruct:reconstruct,synthesize:synthesize,run:run,mulberry:mulberry};
+</script></body></html>
